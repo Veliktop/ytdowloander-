@@ -2,6 +2,9 @@ import asyncio
 import logging
 import os
 import re
+import shutil
+import tempfile
+from pathlib import Path
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -10,6 +13,7 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
+    FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
@@ -51,8 +55,7 @@ def make_progress_bar(percent: int) -> str:
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "<b>YouTube → MP3</b>\n"
-        "<i>Кидай ссылку на видео или Shorts</i>",
+        "<b>YouTube → MP3</b>",
         reply_markup=ReplyKeyboardRemove(),
     )
 
@@ -107,19 +110,51 @@ async def handle_youtube(message: Message):
 
             download_link = data["link"]
             title = (data.get("title") or "Аудиодорожка").strip()
+            safe_title = re.sub(r'[\\/*?:"<>|]+', "_", title)[:80] or "audio"
 
-            await status.edit_text("<i>Отправляю файл...</i>")
+            await status.edit_text("<i>Скачиваю аудиофайл...</i>")
 
-            audio_kb = InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text="Оригинал", url=url)]]
-            )
-            await message.answer_audio(
-                audio=download_link,
-                title=title,
-                performer="YouTube",
-                reply_markup=audio_kb,
-            )
-            await status.delete()
+            tmp_dir = Path(tempfile.mkdtemp(prefix="yt_mp3_"))
+            try:
+                mp3_path = tmp_dir / f"{safe_title}.mp3"
+
+                async with aiohttp.ClientSession(
+                    headers={"User-Agent": "Mozilla/5.0"}
+                ) as dl_session:
+                    async with dl_session.get(
+                        download_link, timeout=120, allow_redirects=True
+                    ) as dl_resp:
+                        if dl_resp.status != 200:
+                            raise RuntimeError(
+                                f"Не удалось скачать файл (HTTP {dl_resp.status})"
+                            )
+                        with open(mp3_path, "wb") as f:
+                            async for chunk in dl_resp.content.iter_chunked(64 * 1024):
+                                f.write(chunk)
+
+                if not mp3_path.exists() or mp3_path.stat().st_size == 0:
+                    raise RuntimeError("Скачанный файл пустой")
+
+                size_mb = mp3_path.stat().st_size / (1024 * 1024)
+                if size_mb > 50:
+                    raise RuntimeError(
+                        f"Файл слишком большой для отправки ({size_mb:.1f} МБ)"
+                    )
+
+                await status.edit_text("<i>Отправляю файл...</i>")
+
+                audio_kb = InlineKeyboardMarkup(
+                    inline_keyboard=[[InlineKeyboardButton(text="Оригинал", url=url)]]
+                )
+                await message.answer_audio(
+                    audio=FSInputFile(mp3_path, filename=f"{safe_title}.mp3"),
+                    title=title,
+                    performer="YouTube",
+                    reply_markup=audio_kb,
+                )
+                await status.delete()
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
 
         except Exception as e:
             log.exception("Ошибка при скачивании аудио")
