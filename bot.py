@@ -2,27 +2,44 @@
 import os
 import re
 import json
-import logging
 import asyncio
+import logging
 import aiohttp
 
 from urllib.parse import urlparse
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.types import Message, BufferedInputFile
 from aiogram.filters import CommandStart
 
 
-# =========================
+# ==================================================
 # НАСТРОЙКИ
-# =========================
+# ==================================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9175984649:AAFXHAkbIRk25-yMFUJGxrDC2HwLtOqnKrE")
-RAPID_API_KEY = os.getenv("RAPID_API_KEY", "b42c075aa9msh4b0379afd95348ep137067jsn4fd80edc3904")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
+RAPID_API_KEY = os.getenv("RAPID_API_KEY", "")
 
 RAPID_API_HOST = "youtube-media-downloader.p.rapidapi.com"
 RAPID_API_URL = f"https://{RAPID_API_HOST}/v2/video/details"
 
 MAX_FILE_SIZE = 50 * 1024 * 1024
+
+# Тайм-ауты
+TIMEOUT = aiohttp.ClientTimeout(
+    total=600,
+    connect=30,
+    sock_connect=30,
+    sock_read=180
+)
+
+# Ограничение одновременных загрузок
+download_semaphore = asyncio.Semaphore(1)
+
+
+# ==================================================
+# ЛОГИРОВАНИЕ
+# ==================================================
 
 logging.basicConfig(
     level=logging.INFO,
@@ -31,15 +48,18 @@ logging.basicConfig(
 
 logger = logging.getLogger(__name__)
 
+
+# ==================================================
+# TELEGRAM
+# ==================================================
+
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
-download_semaphore = asyncio.Semaphore(1)
 
-
-# =========================
+# ==================================================
 # ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
-# =========================
+# ==================================================
 
 def extract_video_id(url: str):
     patterns = [
@@ -59,7 +79,7 @@ def extract_video_id(url: str):
 
 
 def safe_error_text(value, limit=400):
-    """Убирает потенциально секретные URL и токены из текста ошибки."""
+    """Скрывает URL и потенциально секретные параметры."""
 
     value = str(value)
 
@@ -88,6 +108,7 @@ def collect_audio_candidates(data):
     }
 
     def walk(obj):
+
         if isinstance(obj, dict):
 
             url = (
@@ -99,6 +120,7 @@ def collect_audio_candidates(data):
             )
 
             if isinstance(url, str) and url.startswith("http"):
+
                 mime = str(
                     obj.get("mimeType")
                     or obj.get("mime_type")
@@ -118,6 +140,7 @@ def collect_audio_candidates(data):
                 if "audio" in mime or extension in audio_extensions:
 
                     if url not in seen:
+
                         seen.add(url)
 
                         bitrate = (
@@ -143,6 +166,7 @@ def collect_audio_candidates(data):
                 walk(value)
 
         elif isinstance(obj, list):
+
             for item in obj:
                 walk(item)
 
@@ -156,25 +180,120 @@ def collect_audio_candidates(data):
     return candidates
 
 
-# =========================
-# ОТЛАДКА В TELEGRAM
-# =========================
-
 async def send_debug(message: Message, lines: list):
-    text = "🔧 ОТЛАДКА ЗАГРУЗКИ\n\n" + "\n".join(lines)
+
+    debug_text = (
+        "🔧 ОТЛАДКА ЗАГРУЗКИ\n\n"
+        + "\n".join(lines)
+    )
 
     # Telegram ограничивает длину сообщения
-    text = text[:3900]
+    debug_text = debug_text[:3900]
 
     try:
-        await message.answer(text)
-    except Exception as error:
-        logger.error("Не удалось отправить отладку: %s", error)
+        await message.answer(debug_text)
+    except Exception:
+        logger.exception("Не удалось отправить отладку")
 
 
-# =========================
+# ==================================================
+# СКАЧИВАНИЕ ФАЙЛА ЧАСТЯМИ
+# ==================================================
+
+async def download_file(session, url, candidate, debug):
+
+    host = urlparse(url).hostname or "unknown"
+
+    debug.append(f"\nСервер: {host}")
+    debug.append(f"Формат: {candidate['extension']}")
+
+    audio_chunks = []
+    downloaded = 0
+
+    async with session.get(
+        url,
+        headers={
+            "User-Agent": "Mozilla/5.0"
+        },
+        allow_redirects=True
+    ) as response:
+
+        debug.append(f"HTTP: {response.status}")
+
+        content_type = response.headers.get(
+            "Content-Type", "unknown"
+        )
+
+        content_length = response.headers.get(
+            "Content-Length", "unknown"
+        )
+
+        final_host = urlparse(str(response.url)).hostname
+
+        debug.append(f"Content-Type: {content_type}")
+        debug.append(f"Content-Length: {content_length}")
+        debug.append(f"Final host: {final_host}")
+
+        if response.status != 200:
+
+            error_body = await response.text()
+
+            debug.append(
+                "Ответ сервера: "
+                + safe_error_text(error_body)
+            )
+
+            return None
+
+        # Читаем файл частями
+        async for chunk in response.content.iter_chunked(
+            256 * 1024
+        ):
+
+            audio_chunks.append(chunk)
+            downloaded += len(chunk)
+
+            # Проверка размера
+            if downloaded > MAX_FILE_SIZE:
+
+                debug.append("Файл превышает лимит 50 МБ.")
+                return None
+
+            # Логирование каждого примерно 1 МБ
+            if downloaded // (1024 * 1024) != (
+                downloaded - len(chunk)
+            ) // (1024 * 1024):
+
+                logger.info(
+                    "Download progress: %s bytes",
+                    downloaded
+                )
+
+        debug.append(
+            f"Получено байт: {downloaded}"
+        )
+
+        if downloaded == 0:
+            debug.append("Получен пустой файл.")
+            return None
+
+        if (
+            "text/html" in content_type.lower()
+            or b"<html" in b"".join(audio_chunks[:1]).lower()
+        ):
+
+            debug.append(
+                "Вместо аудио получена HTML-страница."
+            )
+
+            return None
+
+        return b"".join(audio_chunks)
+
+
+# ==================================================
 # ОСНОВНАЯ ЗАГРУЗКА
-# =========================
+# ==================================================
 
 async def download_audio(video_url: str, message: Message):
 
@@ -183,7 +302,11 @@ async def download_audio(video_url: str, message: Message):
     video_id = extract_video_id(video_url)
 
     if not video_id:
-        await message.answer("Не удалось определить ID видео.")
+
+        await message.answer(
+            "Не удалось определить ID видео."
+        )
+
         return
 
     debug.append(f"Video ID: {video_id}")
@@ -194,13 +317,15 @@ async def download_audio(video_url: str, message: Message):
         "X-RapidAPI-Host": RAPID_API_HOST
     }
 
-    timeout = aiohttp.ClientTimeout(total=120)
+    async with aiohttp.ClientSession(
+        timeout=TIMEOUT
+    ) as session:
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+        # ------------------------------------------
+        # 1. ЗАПРОС API
+        # ------------------------------------------
 
-        # -------------------------
-        # 1. ЗАПРОС К API
-        # -------------------------
+        debug.append("\n1. ЗАПРОС API")
 
         params = {
             "videoId": video_id,
@@ -209,9 +334,8 @@ async def download_audio(video_url: str, message: Message):
             "audios": "true"
         }
 
-        debug.append("\n1. ЗАПРОС API")
-
         try:
+
             async with session.get(
                 RAPID_API_URL,
                 headers=headers,
@@ -219,210 +343,197 @@ async def download_audio(video_url: str, message: Message):
             ) as response:
 
                 api_status = response.status
-                api_content_type = response.headers.get(
-                    "Content-Type", "unknown"
-                )
 
                 response_text = await response.text()
 
-                debug.append(f"API HTTP: {api_status}")
-                debug.append(f"API Content-Type: {api_content_type}")
+                debug.append(
+                    f"API HTTP: {api_status}"
+                )
+
+                debug.append(
+                    "API Content-Type: "
+                    + response.headers.get(
+                        "Content-Type", "unknown"
+                    )
+                )
 
                 if api_status != 200:
+
                     debug.append(
-                        "API ERROR: " +
-                        safe_error_text(response_text)
+                        "API ERROR: "
+                        + safe_error_text(response_text)
                     )
 
                     await send_debug(message, debug)
                     return
 
                 try:
+
                     data = json.loads(response_text)
+
                 except json.JSONDecodeError:
+
                     debug.append("API вернул невалидный JSON.")
-                    debug.append(
-                        safe_error_text(response_text)
-                    )
 
                     await send_debug(message, debug)
                     return
 
         except Exception as error:
-            debug.append(f"Ошибка обращения к API: {type(error).__name__}")
-            debug.append(safe_error_text(error))
+
+            debug.append(
+                f"Ошибка API: {type(error).__name__}"
+            )
+
+            debug.append(
+                safe_error_text(error)
+            )
 
             await send_debug(message, debug)
             return
 
-        # -------------------------
+        # ------------------------------------------
         # 2. ПОИСК АУДИО
-        # -------------------------
+        # ------------------------------------------
 
         candidates = collect_audio_candidates(data)
 
         debug.append("\n2. ПОИСК АУДИО")
-        debug.append(f"Найдено аудиоссылок: {len(candidates)}")
+        debug.append(
+            f"Найдено аудиоссылок: {len(candidates)}"
+        )
 
         if not candidates:
-            debug.append("Аудиоформаты не найдены.")
 
-            # Показываем структуру ответа без ссылок
+            debug.append("Аудиоссылки не найдены.")
+
             if isinstance(data, dict):
+
                 debug.append(
-                    "Ключи API: " + ", ".join(
-                        str(key) for key in list(data.keys())[:30]
+                    "Ключи API: "
+                    + ", ".join(
+                        str(key)
+                        for key in list(data.keys())[:30]
                     )
                 )
 
             await send_debug(message, debug)
             return
 
-        for index, candidate in enumerate(candidates[:10], 1):
-            host = urlparse(candidate["url"]).hostname or "unknown"
+        for index, candidate in enumerate(
+            candidates[:10], 1
+        ):
+
+            host = urlparse(
+                candidate["url"]
+            ).hostname or "unknown"
 
             debug.append(
-                f"{index}. ext={candidate['extension']}, "
+                f"{index}. "
+                f"ext={candidate['extension']}, "
                 f"mime={candidate['mime'] or 'unknown'}, "
                 f"bitrate={candidate['bitrate']}, "
                 f"host={host}"
             )
 
-        # -------------------------
+        # ------------------------------------------
         # 3. СКАЧИВАНИЕ
-        # -------------------------
+        # ------------------------------------------
 
         debug.append("\n3. ПОПЫТКИ СКАЧИВАНИЯ")
 
         last_error = "Неизвестная ошибка"
 
-        for index, candidate in enumerate(candidates[:5], 1):
-
-            audio_url = candidate["url"]
-            host = urlparse(audio_url).hostname or "unknown"
+        for index, candidate in enumerate(
+            candidates[:5], 1
+        ):
 
             debug.append(f"\nПопытка #{index}")
-            debug.append(f"Сервер: {host}")
-            debug.append(f"Формат: {candidate['extension']}")
 
             try:
-                async with session.get(
-                    audio_url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0"
-                    },
-                    allow_redirects=True
-                ) as response:
 
-                    status = response.status
+                audio_data = await download_file(
+                    session,
+                    candidate["url"],
+                    candidate,
+                    debug
+                )
 
-                    content_type = response.headers.get(
-                        "Content-Type", "unknown"
-                    )
+                if audio_data is None:
 
-                    content_length = response.headers.get(
-                        "Content-Length", "unknown"
-                    )
+                    last_error = "Не удалось получить аудио"
+                    continue
 
-                    final_host = urlparse(str(response.url)).hostname
+                extension = (
+                    candidate["extension"] or "audio"
+                )
 
-                    debug.append(f"HTTP: {status}")
-                    debug.append(f"Content-Type: {content_type}")
-                    debug.append(f"Content-Length: {content_length}")
-                    debug.append(f"Final host: {final_host}")
+                filename = f"{video_id}.{extension}"
 
-                    if status != 200:
-                        error_body = await response.text()
+                debug.append("ЗАГРУЗКА УСПЕШНА")
 
-                        last_error = f"HTTP {status}"
+                # ----------------------------------
+                # ОТПРАВКА В TELEGRAM
+                # ----------------------------------
 
-                        debug.append(
-                            "Ответ сервера: " +
-                            safe_error_text(error_body)
-                        )
+                await message.answer_audio(
+                    audio=BufferedInputFile(
+                        audio_data,
+                        filename=filename
+                    ),
+                    caption="Готово."
+                )
 
-                        continue
-
-                    audio_data = await response.read()
-
-                    debug.append(
-                        f"Получено байт: {len(audio_data)}"
-                    )
-
-                    if len(audio_data) == 0:
-                        last_error = "Пустой файл"
-                        debug.append("Сервер вернул пустой файл.")
-                        continue
-
-                    if len(audio_data) > MAX_FILE_SIZE:
-                        last_error = "Файл больше 50 МБ"
-                        debug.append("Файл превышает лимит 50 МБ.")
-                        continue
-
-                    # Проверяем, что сервер действительно вернул аудио,
-                    # а не HTML-страницу с ошибкой.
-                    if (
-                        "text/html" in content_type.lower()
-                        or audio_data[:100].lstrip().lower().startswith(
-                            (b"<!doctype html", b"<html")
-                        )
-                    ):
-                        last_error = "Вместо аудио пришёл HTML"
-                        debug.append("Получена HTML-страница вместо аудио.")
-                        debug.append(
-                            safe_error_text(
-                                audio_data[:300].decode(
-                                    "utf-8", errors="replace"
-                                )
-                            )
-                        )
-                        continue
-
-                    extension = candidate["extension"] or "audio"
-
-                    filename = f"{video_id}.{extension}"
-
-                    debug.append("ЗАГРУЗКА УСПЕШНА")
-
-                    await message.answer_audio(
-                        audio=BufferedInputFile(
-                            audio_data,
-                            filename=filename
-                        ),
-                        caption="Готово."
-                    )
-
-                    return
+                return
 
             except asyncio.TimeoutError:
+
                 last_error = "Timeout"
-                debug.append("Истекло время ожидания.")
+
+                debug.append(
+                    "Истекло время ожидания загрузки."
+                )
+
+                logger.warning(
+                    "Timeout while downloading audio"
+                )
 
             except Exception as error:
+
                 last_error = type(error).__name__
 
                 debug.append(
                     f"Исключение: {type(error).__name__}"
                 )
 
-                debug.append(safe_error_text(error))
+                debug.append(
+                    safe_error_text(error)
+                )
 
-        # -------------------------
-        # 4. ИТОГОВАЯ ОТЛАДКА
-        # -------------------------
+                logger.exception(
+                    "Download attempt failed"
+                )
+
+        # ------------------------------------------
+        # 4. ИТОГ
+        # ------------------------------------------
 
         debug.append("\n4. ИТОГ")
-        debug.append(f"Все попытки неудачны. Последняя ошибка: {last_error}")
+
+        debug.append(
+            f"Все попытки неудачны. "
+            f"Последняя ошибка: {last_error}"
+        )
 
         await send_debug(message, debug)
 
 
-# =========================
+# ==================================================
 # TELEGRAM HANDLERS
-# =========================
+# ==================================================
 
 @dp.message(CommandStart())
 async def start_handler(message: Message):
+
     await message.answer(
         "Отправь ссылку на YouTube-видео или Shorts."
     )
@@ -433,49 +544,70 @@ async def video_handler(message: Message):
 
     url = message.text.strip()
 
-    if "youtube.com" not in url and "youtu.be" not in url:
-        await message.answer("Отправь ссылку на YouTube.")
+    if (
+        "youtube.com" not in url
+        and "youtu.be" not in url
+    ):
+
+        await message.answer(
+            "Отправь ссылку на YouTube."
+        )
+
         return
 
     async with download_semaphore:
 
         status_message = await message.answer(
-            "Получаю информацию и проверяю аудиопотоки..."
+            "Получаю информацию и загружаю аудио..."
         )
 
         try:
-            await download_audio(url, message)
+
+            await download_audio(
+                url,
+                message
+            )
 
         except Exception as error:
-            logger.exception("Необработанная ошибка")
+
+            logger.exception(
+                "Unhandled bot error"
+            )
 
             await message.answer(
-                "Внутренняя ошибка бота: " +
-                type(error).__name__
+                "Внутренняя ошибка: "
+                + type(error).__name__
             )
 
         finally:
+
             try:
                 await status_message.delete()
             except Exception:
                 pass
 
 
-# =========================
+# ==================================================
 # ЗАПУСК
-# =========================
+# ==================================================
 
 async def main():
 
     if not BOT_TOKEN:
-        raise RuntimeError("Не задан BOT_TOKEN")
+        raise RuntimeError(
+            "Не задан BOT_TOKEN в Railway Variables"
+        )
 
     if not RAPID_API_KEY:
-        raise RuntimeError("Не задан RAPID_API_KEY")
+        raise RuntimeError(
+            "Не задан RAPID_API_KEY в Railway Variables"
+        )
 
-    await bot.delete_webhook(drop_pending_updates=True)
+    await bot.delete_webhook(
+        drop_pending_updates=True
+    )
 
-    logger.info("Bot started")
+    logger.info("Bot started successfully")
 
     await dp.start_polling(bot)
 
