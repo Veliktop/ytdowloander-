@@ -1,222 +1,482 @@
-import asyncio
-import logging
+
 import os
 import re
-import shutil
-import tempfile
-from pathlib import Path
-
+import json
+import logging
+import asyncio
 import aiohttp
-from aiogram import Bot, Dispatcher, F
-from aiogram.client.default import DefaultBotProperties
-from aiogram.enums import ParseMode
-from aiogram.filters import Command
-from aiogram.types import (
-    FSInputFile,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-    ReplyKeyboardRemove,
-)
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-RAPID_API_KEY = os.getenv(
-    "RAPID_API_KEY",
-    "b42c075aa9msh4b0379afd95348ep137067jsn4fd80edc3904",
-)
+from urllib.parse import urlparse
+from aiogram import Bot, Dispatcher, F
+from aiogram.types import Message, BufferedInputFile
+from aiogram.filters import CommandStart
+
+
+# =========================
+# НАСТРОЙКИ
+# =========================
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "9175984649:AAFXHAkbIRk25-yMFUJGxrDC2HwLtOqnKrE")
+RAPID_API_KEY = os.getenv("RAPID_API_KEY", "b42c075aa9msh4b0379afd95348ep137067jsn4fd80edc3904")
+
 RAPID_API_HOST = "youtube-media-downloader.p.rapidapi.com"
 RAPID_API_URL = f"https://{RAPID_API_HOST}/v2/video/details"
 
+MAX_FILE_SIZE = 50 * 1024 * 1024
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    datefmt="%H:%M:%S",
+    format="%(asctime)s | %(levelname)s | %(message)s"
 )
-log = logging.getLogger("yt_audio_bot")
 
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+logger = logging.getLogger(__name__)
+
+bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-download_lock = asyncio.Semaphore(1)
+
+download_semaphore = asyncio.Semaphore(1)
 
 
-def extract_video_id(url: str) -> str | None:
-    match = re.search(r"(?:v=|youtu\.be/|/embed/|/shorts/)([\w-]{11})", url)
-    return match.group(1) if match else None
+# =========================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# =========================
+
+def extract_video_id(url: str):
+    patterns = [
+        r"(?:youtube\.com/watch\?v=)([a-zA-Z0-9_-]{11})",
+        r"(?:youtu\.be/)([a-zA-Z0-9_-]{11})",
+        r"(?:youtube\.com/shorts/)([a-zA-Z0-9_-]{11})",
+        r"(?:youtube\.com/embed/)([a-zA-Z0-9_-]{11})",
+    ]
+
+    for pattern in patterns:
+        match = re.search(pattern, url)
+
+        if match:
+            return match.group(1)
+
+    return None
 
 
-def extract_title(data: dict) -> str:
-    for key in ("title", "name"):
-        val = data.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    for block_key in ("video", "videoDetails", "details", "info", "data"):
-        block = data.get(block_key)
-        if isinstance(block, dict):
-            for key in ("title", "name"):
-                val = block.get(key)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-    return "Аудиодорожка"
+def safe_error_text(value, limit=400):
+    """Убирает потенциально секретные URL и токены из текста ошибки."""
 
+    value = str(value)
 
-def collect_audio_candidates(obj) -> list[dict]:
-    found: list[dict] = []
-
-    def walk(node):
-        if isinstance(node, dict):
-            url = None
-            for k in ("url", "downloadUrl", "link", "src"):
-                v = node.get(k)
-                if isinstance(v, str) and v.startswith(("http://", "https://")):
-                    url = v
-                    break
-            mime = str(node.get("mimeType") or node.get("mime") or "").lower()
-            ext = str(node.get("extension") or node.get("ext") or "").lower()
-            bitrate = node.get("bitrate") or node.get("audioBitrate") or 0
-            try:
-                bitrate_num = int(bitrate)
-            except Exception:
-                bitrate_num = 0
-
-            if url and ("audio" in mime or ext in ("mp3", "m4a", "aac", "ogg", "opus", "webm")):
-                found.append(
-                    {
-                        "url": url,
-                        "ext": ext or ("m4a" if "mp4" in mime else "mp3"),
-                        "bitrate": bitrate_num,
-                    }
-                )
-            for v in node.values():
-                walk(v)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(obj)
-    found.sort(key=lambda x: x["bitrate"], reverse=True)
-    return found
-
-
-@dp.message(Command("start"))
-async def cmd_start(message: Message):
-    await message.answer(
-        "<b>YouTube → MP3</b>",
-        reply_markup=ReplyKeyboardRemove(),
+    value = re.sub(
+        r"https?://\S+",
+        "[URL скрыт]",
+        value
     )
 
+    value = re.sub(
+        r"(?i)(signature|sig|token|key|api_key)=([^&\s]+)",
+        r"\1=[СКРЫТО]",
+        value
+    )
 
-@dp.message(F.text.contains("youtu"))
-async def handle_youtube(message: Message):
-    url = message.text.strip().split()[0]
-    video_id = extract_video_id(url)
+    return value[:limit]
+
+
+def collect_audio_candidates(data):
+    candidates = []
+    seen = set()
+
+    audio_extensions = {
+        "mp3", "m4a", "aac", "ogg",
+        "opus", "webm", "weba", "wav"
+    }
+
+    def walk(obj):
+        if isinstance(obj, dict):
+
+            url = (
+                obj.get("url")
+                or obj.get("downloadUrl")
+                or obj.get("download_url")
+                or obj.get("link")
+                or obj.get("src")
+            )
+
+            if isinstance(url, str) and url.startswith("http"):
+                mime = str(
+                    obj.get("mimeType")
+                    or obj.get("mime_type")
+                    or obj.get("type")
+                    or ""
+                ).lower()
+
+                extension = str(
+                    obj.get("extension")
+                    or obj.get("ext")
+                    or ""
+                ).lower().replace(".", "")
+
+                if not extension:
+                    extension = urlparse(url).path.split(".")[-1].lower()
+
+                if "audio" in mime or extension in audio_extensions:
+
+                    if url not in seen:
+                        seen.add(url)
+
+                        bitrate = (
+                            obj.get("bitrate")
+                            or obj.get("audioBitrate")
+                            or obj.get("bit_rate")
+                            or 0
+                        )
+
+                        try:
+                            bitrate = int(bitrate)
+                        except (TypeError, ValueError):
+                            bitrate = 0
+
+                        candidates.append({
+                            "url": url,
+                            "mime": mime,
+                            "extension": extension,
+                            "bitrate": bitrate
+                        })
+
+            for value in obj.values():
+                walk(value)
+
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+
+    walk(data)
+
+    candidates.sort(
+        key=lambda item: item["bitrate"],
+        reverse=True
+    )
+
+    return candidates
+
+
+# =========================
+# ОТЛАДКА В TELEGRAM
+# =========================
+
+async def send_debug(message: Message, lines: list):
+    text = "🔧 ОТЛАДКА ЗАГРУЗКИ\n\n" + "\n".join(lines)
+
+    # Telegram ограничивает длину сообщения
+    text = text[:3900]
+
+    try:
+        await message.answer(text)
+    except Exception as error:
+        logger.error("Не удалось отправить отладку: %s", error)
+
+
+# =========================
+# ОСНОВНАЯ ЗАГРУЗКА
+# =========================
+
+async def download_audio(video_url: str, message: Message):
+
+    debug = []
+
+    video_id = extract_video_id(video_url)
 
     if not video_id:
-        await message.answer("<b>Не удалось распознать ссылку</b>")
+        await message.answer("Не удалось определить ID видео.")
         return
 
-    status = await message.answer("<i>Получаю аудио...</i>")
+    debug.append(f"Video ID: {video_id}")
+    debug.append(f"API host: {RAPID_API_HOST}")
 
-    async with download_lock:
-        headers = {
-            "x-rapidapi-key": RAPID_API_KEY,
-            "x-rapidapi-host": RAPID_API_HOST,
-        }
+    headers = {
+        "X-RapidAPI-Key": RAPID_API_KEY,
+        "X-RapidAPI-Host": RAPID_API_HOST
+    }
+
+    timeout = aiohttp.ClientTimeout(total=120)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+
+        # -------------------------
+        # 1. ЗАПРОС К API
+        # -------------------------
+
         params = {
             "videoId": video_id,
             "urlAccess": "normal",
             "videos": "false",
-            "audios": "true",
+            "audios": "true"
         }
 
+        debug.append("\n1. ЗАПРОС API")
+
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    RAPID_API_URL, headers=headers, params=params, timeout=45
-                ) as resp:
-                    if resp.status != 200:
-                        text = await resp.text()
-                        log.warning("API HTTP %s: %s", resp.status, text[:300])
-                        await status.edit_text(
-                            f"<b>Ошибка API (HTTP {resp.status})</b>"
-                        )
-                        return
-                    data = await resp.json()
+            async with session.get(
+                RAPID_API_URL,
+                headers=headers,
+                params=params
+            ) as response:
 
-            candidates = collect_audio_candidates(data)
-            if not candidates:
-                log.warning("Аудио не найдено в ответе: %s", str(data)[:800])
-                await status.edit_text("<b>Аудиопоток не найден в ответе API</b>")
-                return
+                api_status = response.status
+                api_content_type = response.headers.get(
+                    "Content-Type", "unknown"
+                )
 
-            title = extract_title(data)
-            safe_title = re.sub(r'[\\/*?:"<>|]+', "_", title)[:80] or "audio"
+                response_text = await response.text()
 
-            await status.edit_text("<i>Скачиваю аудиофайл...</i>")
+                debug.append(f"API HTTP: {api_status}")
+                debug.append(f"API Content-Type: {api_content_type}")
 
-            tmp_dir = Path(tempfile.mkdtemp(prefix="yt_aud_"))
-            try:
-                downloaded_path: Path | None = None
-                last_err = ""
-
-                async with aiohttp.ClientSession(
-                    headers={"User-Agent": "Mozilla/5.0"}
-                ) as dl_session:
-                    for cand in candidates[:4]:
-                        ext = cand["ext"] if cand["ext"] in ("mp3", "m4a", "ogg", "opus") else "m4a"
-                        file_path = tmp_dir / f"{safe_title}.{ext}"
-                        try:
-                            async with dl_session.get(
-                                cand["url"], timeout=120, allow_redirects=True
-                            ) as dl_resp:
-                                if dl_resp.status != 200:
-                                    last_err = f"HTTP {dl_resp.status}"
-                                    continue
-                                with open(file_path, "wb") as f:
-                                    async for chunk in dl_resp.content.iter_chunked(64 * 1024):
-                                        f.write(chunk)
-                            if file_path.exists() and file_path.stat().st_size > 0:
-                                downloaded_path = file_path
-                                break
-                        except Exception as e:
-                            last_err = str(e)
-                            continue
-
-                if not downloaded_path:
-                    raise RuntimeError(f"Не удалось скачать аудио ({last_err})")
-
-                size_mb = downloaded_path.stat().st_size / (1024 * 1024)
-                if size_mb > 50:
-                    raise RuntimeError(
-                        f"Файл слишком большой для Telegram ({size_mb:.1f} МБ)"
+                if api_status != 200:
+                    debug.append(
+                        "API ERROR: " +
+                        safe_error_text(response_text)
                     )
 
-                await status.edit_text("<i>Отправляю файл...</i>")
+                    await send_debug(message, debug)
+                    return
 
-                audio_kb = InlineKeyboardMarkup(
-                    inline_keyboard=[[InlineKeyboardButton(text="Оригинал", url=url)]]
+                try:
+                    data = json.loads(response_text)
+                except json.JSONDecodeError:
+                    debug.append("API вернул невалидный JSON.")
+                    debug.append(
+                        safe_error_text(response_text)
+                    )
+
+                    await send_debug(message, debug)
+                    return
+
+        except Exception as error:
+            debug.append(f"Ошибка обращения к API: {type(error).__name__}")
+            debug.append(safe_error_text(error))
+
+            await send_debug(message, debug)
+            return
+
+        # -------------------------
+        # 2. ПОИСК АУДИО
+        # -------------------------
+
+        candidates = collect_audio_candidates(data)
+
+        debug.append("\n2. ПОИСК АУДИО")
+        debug.append(f"Найдено аудиоссылок: {len(candidates)}")
+
+        if not candidates:
+            debug.append("Аудиоформаты не найдены.")
+
+            # Показываем структуру ответа без ссылок
+            if isinstance(data, dict):
+                debug.append(
+                    "Ключи API: " + ", ".join(
+                        str(key) for key in list(data.keys())[:30]
+                    )
                 )
-                await message.answer_audio(
-                    audio=FSInputFile(
-                        downloaded_path, filename=downloaded_path.name
-                    ),
-                    title=title,
-                    performer="YouTube",
-                    reply_markup=audio_kb,
+
+            await send_debug(message, debug)
+            return
+
+        for index, candidate in enumerate(candidates[:10], 1):
+            host = urlparse(candidate["url"]).hostname or "unknown"
+
+            debug.append(
+                f"{index}. ext={candidate['extension']}, "
+                f"mime={candidate['mime'] or 'unknown'}, "
+                f"bitrate={candidate['bitrate']}, "
+                f"host={host}"
+            )
+
+        # -------------------------
+        # 3. СКАЧИВАНИЕ
+        # -------------------------
+
+        debug.append("\n3. ПОПЫТКИ СКАЧИВАНИЯ")
+
+        last_error = "Неизвестная ошибка"
+
+        for index, candidate in enumerate(candidates[:5], 1):
+
+            audio_url = candidate["url"]
+            host = urlparse(audio_url).hostname or "unknown"
+
+            debug.append(f"\nПопытка #{index}")
+            debug.append(f"Сервер: {host}")
+            debug.append(f"Формат: {candidate['extension']}")
+
+            try:
+                async with session.get(
+                    audio_url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0"
+                    },
+                    allow_redirects=True
+                ) as response:
+
+                    status = response.status
+
+                    content_type = response.headers.get(
+                        "Content-Type", "unknown"
+                    )
+
+                    content_length = response.headers.get(
+                        "Content-Length", "unknown"
+                    )
+
+                    final_host = urlparse(str(response.url)).hostname
+
+                    debug.append(f"HTTP: {status}")
+                    debug.append(f"Content-Type: {content_type}")
+                    debug.append(f"Content-Length: {content_length}")
+                    debug.append(f"Final host: {final_host}")
+
+                    if status != 200:
+                        error_body = await response.text()
+
+                        last_error = f"HTTP {status}"
+
+                        debug.append(
+                            "Ответ сервера: " +
+                            safe_error_text(error_body)
+                        )
+
+                        continue
+
+                    audio_data = await response.read()
+
+                    debug.append(
+                        f"Получено байт: {len(audio_data)}"
+                    )
+
+                    if len(audio_data) == 0:
+                        last_error = "Пустой файл"
+                        debug.append("Сервер вернул пустой файл.")
+                        continue
+
+                    if len(audio_data) > MAX_FILE_SIZE:
+                        last_error = "Файл больше 50 МБ"
+                        debug.append("Файл превышает лимит 50 МБ.")
+                        continue
+
+                    # Проверяем, что сервер действительно вернул аудио,
+                    # а не HTML-страницу с ошибкой.
+                    if (
+                        "text/html" in content_type.lower()
+                        or audio_data[:100].lstrip().lower().startswith(
+                            (b"<!doctype html", b"<html")
+                        )
+                    ):
+                        last_error = "Вместо аудио пришёл HTML"
+                        debug.append("Получена HTML-страница вместо аудио.")
+                        debug.append(
+                            safe_error_text(
+                                audio_data[:300].decode(
+                                    "utf-8", errors="replace"
+                                )
+                            )
+                        )
+                        continue
+
+                    extension = candidate["extension"] or "audio"
+
+                    filename = f"{video_id}.{extension}"
+
+                    debug.append("ЗАГРУЗКА УСПЕШНА")
+
+                    await message.answer_audio(
+                        audio=BufferedInputFile(
+                            audio_data,
+                            filename=filename
+                        ),
+                        caption="Готово."
+                    )
+
+                    return
+
+            except asyncio.TimeoutError:
+                last_error = "Timeout"
+                debug.append("Истекло время ожидания.")
+
+            except Exception as error:
+                last_error = type(error).__name__
+
+                debug.append(
+                    f"Исключение: {type(error).__name__}"
                 )
-                await status.delete()
-            finally:
-                shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        except Exception as e:
-            log.exception("Ошибка при обработке видео")
-            await status.edit_text(f"<b>Ошибка</b>\n<i>{str(e)[:200]}</i>")
+                debug.append(safe_error_text(error))
 
+        # -------------------------
+        # 4. ИТОГОВАЯ ОТЛАДКА
+        # -------------------------
+
+        debug.append("\n4. ИТОГ")
+        debug.append(f"Все попытки неудачны. Последняя ошибка: {last_error}")
+
+        await send_debug(message, debug)
+
+
+# =========================
+# TELEGRAM HANDLERS
+# =========================
+
+@dp.message(CommandStart())
+async def start_handler(message: Message):
+    await message.answer(
+        "Отправь ссылку на YouTube-видео или Shorts."
+    )
+
+
+@dp.message(F.text)
+async def video_handler(message: Message):
+
+    url = message.text.strip()
+
+    if "youtube.com" not in url and "youtu.be" not in url:
+        await message.answer("Отправь ссылку на YouTube.")
+        return
+
+    async with download_semaphore:
+
+        status_message = await message.answer(
+            "Получаю информацию и проверяю аудиопотоки..."
+        )
+
+        try:
+            await download_audio(url, message)
+
+        except Exception as error:
+            logger.exception("Необработанная ошибка")
+
+            await message.answer(
+                "Внутренняя ошибка бота: " +
+                type(error).__name__
+            )
+
+        finally:
+            try:
+                await status_message.delete()
+            except Exception:
+                pass
+
+
+# =========================
+# ЗАПУСК
+# =========================
 
 async def main():
+
     if not BOT_TOKEN:
-        raise SystemExit("Не задан BOT_TOKEN!")
+        raise RuntimeError("Не задан BOT_TOKEN")
+
+    if not RAPID_API_KEY:
+        raise RuntimeError("Не задан RAPID_API_KEY")
+
     await bot.delete_webhook(drop_pending_updates=True)
-    log.info("YouTube audio бот запущен")
+
+    logger.info("Bot started")
+
     await dp.start_polling(bot)
 
 
